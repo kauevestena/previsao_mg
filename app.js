@@ -11,6 +11,8 @@ const VIRIDIS_STOPS = [
   "#fde725"  // 1.00
 ];
 
+// O agendamento é de três horas; marque como desatualizado após duas janelas.
+const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
 const METRIC_LABELS = {
   temp_atual: "Temperatura Atual (°C)",
   temp_min: "Temperatura Mínima (°C)",
@@ -359,20 +361,24 @@ async function loadGeoJSON() {
   const statusBanner = document.getElementById("status-banner");
   const lastUpdated = document.getElementById("last-updated");
   try {
-    const resp = await fetch(`data/minas_gerais_municipios.geojson?t=${Date.now()}`);
+    const resp = await fetch("data/minas_gerais_municipios.geojson", { cache: "no-cache" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     geojsonData = await resp.json();
 
     const meta = geojsonData.metadata || {};
     const total = geojsonData.features ? geojsonData.features.length : 0;
-    const okCount = meta.municipios_atualizados_com_sucesso ?? total;
+    const okCount = meta.municipios_atualizados_com_sucesso ?? 0;
+    const updatedAt = Date.parse(meta.atualizado_em);
+    const hasUpdate = Number.isFinite(updatedAt);
+    const isStale = hasUpdate && Date.now() - updatedAt > STALE_AFTER_MS;
+    const isPartial = meta.status_ultima_coleta === "parcial" || okCount < total;
 
-    statusBanner.textContent = `${okCount}/${total} municípios de MG atualizados (Open-Meteo)`;
-
-    if (meta.atualizado_em) {
-      const dt = new Date(meta.atualizado_em);
-      lastUpdated.textContent = `Última atualização: ${dt.toLocaleString("pt-BR")}`;
-    }
+    statusBanner.textContent = hasUpdate
+      ? `${isStale ? "Dados desatualizados. " : ""}${isPartial ? "Coleta parcial: " : ""}${okCount}/${total} municípios de MG com dados na última coleta (Open-Meteo)`
+      : "Nenhuma coleta meteorológica confirmada (Open-Meteo)";
+    lastUpdated.textContent = hasUpdate
+      ? `Última coleta com dados: ${new Date(updatedAt).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" })} (horário de Brasília)`
+      : "Última coleta com dados: --";
 
     addOrUpdateChoroplethLayers();
   } catch (err) {

@@ -7,12 +7,15 @@ de precisão de coordenadas para 4 casas decimais) e coletar as temperaturas rea
 GeoJSON (`data/minas_gerais_municipios.geojson`).
 """
 
-import concurrent.futures
 import datetime
 import json
 import logging
+import math
 import os
+import random
+import tempfile
 import time
+from email.utils import parsedate_to_datetime
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -30,6 +33,13 @@ IBGE_MALHA_URL = (
     "?formato=application/vnd.geo+json&qualidade=minima&intrarregiao=municipio"
 )
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+# Orçamento conservador: até 60 localidades a cada 7 s, abaixo de 600/minuto.
+MAX_BATCH_SIZE = 60
+REQUEST_INTERVAL_SECONDS = 7
+MAX_ATTEMPTS = 3
+MAX_RETRY_DELAY_SECONDS = 120
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+TEMPERATURE_FIELDS = ("temp_atual", "temp_min", "temp_max")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEOJSON_PATH = os.path.join(BASE_DIR, "data", "minas_gerais_municipios.geojson")
@@ -129,7 +139,6 @@ def ensure_base_geojson() -> dict:
     resp_malha.raise_for_status()
     geojson = resp_malha.json()
 
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     for feature in geojson.get("features", []):
         feature["geometry"] = generalize_geometry(feature.get("geometry", {}), precision=4)
         props = feature.setdefault("properties", {})
@@ -142,18 +151,37 @@ def ensure_base_geojson() -> dict:
         props.setdefault("temp_atual", None)
         props.setdefault("temp_min", None)
         props.setdefault("temp_max", None)
-        props.setdefault("atualizado_em", now_iso)
-        props.setdefault("fonte_dados", "Open-Meteo")
-
-    with open(GEOJSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(geojson, f, ensure_ascii=False, separators=(",", ":"))
-
-    logging.info("GeoJSON generalizado de Minas Gerais salvo com sucesso em %s.", GEOJSON_PATH)
     return geojson
 
 
+def retry_after_seconds(value: Optional[str]) -> float:
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+            return max(0, (retry_at - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
+
+def parse_temperature(value) -> Optional[float]:
+    if isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value):
+        return round(value, 1)
+    return None
+
+
+def first_daily_value(daily: dict, field: str) -> Optional[float]:
+    values = daily.get(field)
+    return parse_temperature(values[0]) if isinstance(values, list) and values else None
+
+
 def fetch_open_meteo_batch(
-    batch_idx: int, features_batch: List[dict]
+    session: requests.Session, batch_idx: int, features_batch: List[dict]
 ) -> Tuple[int, Dict[str, Dict[str, Optional[float]]]]:
     """
     Consulta a API pública Open-Meteo para um lote de municípios usando suas coordenadas (lat, lon).
@@ -171,52 +199,81 @@ def fetch_open_meteo_batch(
         "forecast_days": 1,
     }
 
-    for attempt in range(3):
+    for attempt in range(MAX_ATTEMPTS):
+        status = None
+        retry_after = 0
         try:
-            resp = requests.get(OPEN_METEO_URL, params=params, timeout=30)
+            resp = session.get(OPEN_METEO_URL, params=params, timeout=(10, 30))
             resp.raise_for_status()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status not in RETRYABLE_STATUS_CODES or attempt + 1 == MAX_ATTEMPTS:
+                raise
+            retry_after = retry_after_seconds(exc.response.headers.get("Retry-After"))
+            if retry_after > MAX_RETRY_DELAY_SECONDS:
+                logging.warning("Open-Meteo pediu %.0f s de espera; lote %d interrompido.", retry_after, batch_idx)
+                raise
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt + 1 == MAX_ATTEMPTS:
+                raise
+        else:
             payload = resp.json()
             break
-        except Exception as exc:
-            if attempt == 2:
-                raise
-            time.sleep(1.0 * (attempt + 1))
+
+        delay = max(retry_after, (30 if status == 429 else REQUEST_INTERVAL_SECONDS) * 2**attempt)
+        delay = min(MAX_RETRY_DELAY_SECONDS, delay + random.uniform(0, 2))
+        logging.warning("Lote %d: %s; nova tentativa em %.0f s.", batch_idx, status or "falha de rede", delay)
+        time.sleep(delay)
 
     if isinstance(payload, dict):
         payload = [payload]
+    if not isinstance(payload, list) or len(payload) != len(features_batch):
+        raise ValueError(f"Lote {batch_idx}: Open-Meteo não devolveu um resultado por município.")
 
     results: Dict[str, Dict[str, Optional[float]]] = {}
-    for feat, item in zip(features_batch, payload):
+    for feat, item in zip(features_batch, payload, strict=True):
+        if not isinstance(item, dict) or item.get("error"):
+            raise ValueError(f"Lote {batch_idx}: resultado inválido de Open-Meteo.")
         cod = str(feat["properties"]["cod_ibge"])
-        current_block = item.get("current", {})
-        daily_block = item.get("daily", {})
-
-        temp_atual = current_block.get("temperature_2m")
-        max_list = daily_block.get("temperature_2m_max") or []
-        min_list = daily_block.get("temperature_2m_min") or []
-
-        temp_max = max_list[0] if max_list else temp_atual
-        temp_min = min_list[0] if min_list else temp_atual
-
+        current = item.get("current") or {}
+        daily = item.get("daily") or {}
+        if not isinstance(current, dict) or not isinstance(daily, dict):
+            raise ValueError(f"Lote {batch_idx}: blocos de temperatura inválidos para município {cod}.")
         results[cod] = {
-            "temp_atual": round(float(temp_atual), 1) if temp_atual is not None else None,
-            "temp_min": round(float(temp_min), 1) if temp_min is not None else None,
-            "temp_max": round(float(temp_max), 1) if temp_max is not None else None,
+            "temp_atual": parse_temperature(current.get("temperature_2m")),
+            "temp_min": first_daily_value(daily, "temperature_2m_min"),
+            "temp_max": first_daily_value(daily, "temperature_2m_max"),
         }
 
     return batch_idx, results
 
 
-def update_all_counties(batch_size: int = 80, max_workers: int = 4) -> None:
+def save_geojson(geojson: dict) -> None:
+    """Substitui o último snapshot só depois de gravar todo o novo arquivo."""
+    temporary_file = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(GEOJSON_PATH), delete=False
+        ) as f:
+            temporary_file = f.name
+            json.dump(geojson, f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        os.replace(temporary_file, GEOJSON_PATH)
+    finally:
+        if temporary_file is not None and os.path.exists(temporary_file):
+            os.unlink(temporary_file)
+
+
+def update_all_counties(batch_size: int = MAX_BATCH_SIZE) -> None:
     """
     Atualiza as temperaturas (atual, mínima e máxima) de todos os 853 municípios de Minas Gerais
     e salva no mesmo arquivo GeoJSON (`data/minas_gerais_municipios.geojson`).
     """
+    if not 1 <= batch_size <= MAX_BATCH_SIZE:
+        raise ValueError(f"O lote deve ter entre 1 e {MAX_BATCH_SIZE} municípios.")
     geojson = ensure_base_geojson()
     features = geojson.get("features", [])
     if not features:
-        logging.error("Nenhuma feature encontrada no GeoJSON.")
-        return
+        raise ValueError("Nenhuma feature encontrada no GeoJSON.")
 
     logging.info(
         "Coletando temperaturas reais (atual, mínima e máxima) via API pública Open-Meteo para %d municípios de MG...",
@@ -226,43 +283,39 @@ def update_all_counties(batch_size: int = 80, max_workers: int = 4) -> None:
     batches = [features[i : i + batch_size] for i in range(0, len(features), batch_size)]
     all_results: Dict[str, Dict[str, Optional[float]]] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(fetch_open_meteo_batch, idx + 1, batch)
-            for idx, batch in enumerate(batches)
-        ]
-        for fut in concurrent.futures.as_completed(futures):
-            b_idx, b_res = fut.result()
+    with requests.Session() as session:
+        for idx, batch in enumerate(batches, start=1):
+            if idx > 1:
+                time.sleep(REQUEST_INTERVAL_SECONDS)
+            b_idx, b_res = fetch_open_meteo_batch(session, idx, batch)
             all_results.update(b_res)
-            logging.info(
-                "Lote %d/%d concluído (%d/%d municípios acumulados).",
-                b_idx,
-                len(batches),
-                len(all_results),
-                len(features),
-            )
+            logging.info("Lote %d/%d concluído (%d/%d municípios).", b_idx, len(batches),
+                         len(all_results), len(features))
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     ok_count = 0
-
+    complete_count = 0
     for feat in features:
         props = feat["properties"]
-        cod = str(props["cod_ibge"])
-        data = all_results.get(cod)
-        props["atualizado_em"] = now_iso
+        data = all_results[str(props["cod_ibge"])]
+        # Nunca carregar valores antigos para o snapshot novo. A ausência de uma
+        # métrica diária também não autoriza substituí-la pela temperatura atual.
+        props.update(data)
+        has_data = any(value is not None for value in data.values())
+        complete = all(value is not None for value in data.values())
+        props["atualizado_em"] = now_iso if has_data else None
         props["fonte_dados"] = "Open-Meteo API"
-        if data and data["temp_atual"] is not None:
-            props["temp_atual"] = data["temp_atual"]
-            props["temp_min"] = data["temp_min"]
-            props["temp_max"] = data["temp_max"]
-            props["status_coleta"] = "ok"
-            ok_count += 1
-        else:
-            props["status_coleta"] = "sem_dados"
+        props["status_coleta"] = "ok" if complete else "parcial" if has_data else "sem_dados"
+        ok_count += has_data
+        complete_count += complete
 
-    atuais = [f["properties"]["temp_atual"] for f in features if f["properties"].get("temp_atual") is not None]
-    mins = [f["properties"]["temp_min"] for f in features if f["properties"].get("temp_min") is not None]
-    maxs = [f["properties"]["temp_max"] for f in features if f["properties"].get("temp_max") is not None]
+    if not ok_count:
+        raise ValueError("Open-Meteo não devolveu temperaturas utilizáveis; snapshot anterior preservado.")
+
+    atuais, mins, maxs = (
+        [f["properties"][field] for f in features if f["properties"][field] is not None]
+        for field in TEMPERATURE_FIELDS
+    )
 
     geojson["metadata"] = {
         "estado": "Minas Gerais (MG)",
@@ -272,7 +325,7 @@ def update_all_counties(batch_size: int = 80, max_workers: int = 4) -> None:
         "atualizado_em": now_iso,
         "total_municipios": len(features),
         "municipios_atualizados_com_sucesso": ok_count,
-        "status_ultima_coleta": "ok" if ok_count == len(features) else "parcial",
+        "status_ultima_coleta": "ok" if complete_count == len(features) else "parcial",
         "resumo_estadual": {
             "temp_atual_min": min(atuais) if atuais else None,
             "temp_atual_max": max(atuais) if atuais else None,
@@ -281,8 +334,7 @@ def update_all_counties(batch_size: int = 80, max_workers: int = 4) -> None:
         },
     }
 
-    with open(GEOJSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(geojson, f, ensure_ascii=False, separators=(",", ":"))
+    save_geojson(geojson)
 
     logging.info(
         "Sucesso! %d/%d municípios de Minas Gerais atualizados no arquivo %s.",

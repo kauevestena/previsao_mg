@@ -17,7 +17,7 @@ Visualizador web **serverless** em mapa coroplético para exibição das tempera
 - **Busca com Voo Automático (`flyTo`)**:
   - Busca por qualquer um dos 853 municípios de Minas Gerais pelo nome ou código IBGE (ex.: *Belo Horizonte*, *Uberlândia*, *Juiz de Fora*, *Ouro Preto*), destacando o polígono e centralizando o mapa.
 - **Atualização Automática via GitHub Actions**:
-  - Workflow em [`.github/workflows/update_temperatures.yml`](.github/workflows/update_temperatures.yml) agendado para rodar a cada 5 minutos (`*/5 * * * *`).
+  - Workflow em [`.github/workflows/update_temperatures.yml`](.github/workflows/update_temperatures.yml) agendado para rodar a cada 3 horas (`17 */3 * * *`, UTC). O mapa sinaliza dados desatualizados após 6 horas sem uma coleta com dados.
 
 ---
 
@@ -26,7 +26,7 @@ Visualizador web **serverless** em mapa coroplético para exibição das tempera
 ```text
 ├── .github/
 │   └── workflows/
-│       └── update_temperatures.yml     # GitHub Actions (execução a cada 5 minutos)
+│       └── update_temperatures.yml     # GitHub Actions (execução a cada 3 horas)
 ├── data/
 │   └── minas_gerais_municipios.geojson # 853 municípios de MG generalizados + temperaturas
 ├── docs/
@@ -56,6 +56,13 @@ Visualizador web **serverless** em mapa coroplético para exibição das tempera
    Em seguida, acesse `http://localhost:8000` no navegador.
 
 ---
+
+## Testes sem acessar o Open-Meteo
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py'
+node --test tests/weather_status.test.cjs
+```
 
 ## Documentação e Aprendizados
 

@@ -22,7 +22,8 @@ Aplicamos generalização em três níveis complementares:
 
 - Durante a fase inicial do experimento, verificamos que as páginas de previsão por município do Simepar (`https://www.simepar.br/simepar/forecast_by_counties/...`) estavam protegidas pelo desafio interativo anti-bot **Cloudflare Managed Challenge / Turnstile** (`HTTP 403 Forbidden`), inviabilizando a coleta automatizada em background via GitHub Actions.
 - Ao adotarmos a API pública **Open-Meteo (`https://api.open-meteo.com/v1/forecast`)**, passamos a ter cobertura nacional aberta e sem bloqueios anti-bot, o que permitiu expandir o projeto para todos os **853 municípios de Minas Gerais**.
-- O script [`scripts/update_temperatures.py`](../scripts/update_temperatures.py) calcula o centroide (`lat`, `lon`) de cada um dos 853 polígonos e realiza consultas em lote (11 lotes de até 80 municípios em paralelo com `ThreadPoolExecutor`), atualizando temperatura atual (`temp_atual`), mínima (`temp_min`) e máxima (`temp_max`) de todo o estado em cerca de **3,5 segundos**.
+- O script [`scripts/update_temperatures.py`](../scripts/update_temperatures.py) consulta os centroides municipais em lotes sequenciais de até 60 localidades, com pelo menos sete segundos entre requisições. Isso reduz picos diante dos [limites da API pública](https://open-meteo.com/en/terms). A API aplica limites também por IP e aplicação, então um HTTP 429 ainda pode ocorrer.
+- Falhas temporárias têm até duas novas tentativas com espera crescente. O coletor respeita `Retry-After`; se o servidor pedir mais de dois minutos de espera, a execução é interrompida em vez de repetir cedo demais. Respostas com quantidade incorreta de localidades não são publicadas. Valores ausentes ficam como `null` e não contaminam o resumo estadual.
 
 ## 3. Visualização com MapLibre GL JS e Rampa Contínua Viridis
 
@@ -48,6 +49,6 @@ No frontend serverless (`index.html`, `style.css` e `app.js`):
   2. **Sombreado de Relevo (`hillshade`)**: Camada `relief-hillshade` posicionada sobre o mapa base para evidenciar o relevo mesmo quando o mapa é visto de cima (`pitch: 0°`).
 - **Ativação e Desativação Interativa**: O relevo inicia **ativado por padrão** e pode ser ativado ou desativado a qualquer momento tanto pelo botão **"Visualização de Relevo (DEM)"** no painel lateral quanto pelo botão `TerrainControl` nativo no canto inferior direito do mapa (ambos sincronizados pelo evento `terrain`).
 
-## 5. Atualização Serverless a cada 5 minutos (GitHub Actions)
+## 5. Atualização Serverless a cada 3 horas (GitHub Actions)
 
-O workflow [`.github/workflows/update_temperatures.yml`](../.github/workflows/update_temperatures.yml) executa a cada 5 minutos (`cron: "*/5 * * * *"`), atualizando [`data/minas_gerais_municipios.geojson`](../data/minas_gerais_municipios.geojson) e realizando commit/push automático caso os valores de temperatura tenham mudado.
+O workflow [`.github/workflows/update_temperatures.yml`](../.github/workflows/update_temperatures.yml) executa a cada três horas (`17 */3 * * *`, UTC). Oito coletas por dia representam 6.824 consultas de localidades antes de novas tentativas, usando uma estimativa conservadora de uma unidade por localidade. O arquivo [`data/minas_gerais_municipios.geojson`](../data/minas_gerais_municipios.geojson) só é substituído depois que todos os lotes foram validados e ao menos uma medição foi recebida. O mapa informa a data da última coleta com dados, se ela foi parcial e quando sua idade ultrapassa seis horas.
